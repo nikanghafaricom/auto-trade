@@ -32,7 +32,11 @@ class Config:
     ALLOWED_CHAT_IDS = [x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", os.getenv("TELEGRAM_PERSONAL_ID", "")).split(",") if x.strip()]
     TELEGRAM_PERSONAL_ID = os.getenv("TELEGRAM_PERSONAL_ID", "")
     GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-    VISION_MODEL = os.getenv("VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+    # لیست مدل‌های بینایی به ترتیب اولویت؛ اگر یکی در اکانتت نبود، بعدی امتحان می‌شود
+    VISION_MODELS = [m.strip() for m in os.getenv(
+        "VISION_MODELS",
+        "qwen/qwen3.8-27b,meta-models/muse-spark-open,meta-llama/llama-4-scout-17b-16e-instruct"
+    ).split(",") if m.strip()]
     HAMRAVESH_WEBHOOK_URL = os.getenv("HAMRAVESH_WEBHOOK_URL", "")
     SECRET_TOKEN = os.getenv("SECRET_TOKEN", "")
     # اگر قیمت ورود با این درصد از محدوده‌ی ورود فاصله بگیرد... (فعلاً فقط برای لاگ)
@@ -81,35 +85,52 @@ def parse_screenshot(image_bytes: bytes) -> Optional[dict]:
         logger.error("GROQ_API_KEY تنظیم نشده.")
         return None
     b64 = base64.b64encode(image_bytes).decode()
-    payload = {
-        "model": config.VISION_MODEL,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": VISION_PROMPT},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-            ]
-        }],
-        "temperature": 0,
-        "max_tokens": 400,
-        "response_format": {"type": "json_object"}
-    }
     headers = {"Authorization": f"Bearer {config.GROQ_API_KEY}", "Content-Type": "application/json"}
-    for attempt in range(3):
-        try:
-            r = requests.post("https://api.groq.com/openai/v1/chat/completions", json=payload, headers=headers, timeout=40)
-            if r.status_code == 429:
-                time.sleep(3 * (attempt + 1))
-                continue
-            if r.status_code != 200:
-                logger.error(f"خطای Groq بینایی: {r.status_code} {r.text[:300]}")
-                return None
-            content = r.json()["choices"][0]["message"]["content"].strip()
-            content = re.sub(r"^```(?:json)?|```$", "", content).strip()
-            return json.loads(content)
-        except Exception as e:
-            logger.error(f"خطا در خواندن اسکرین‌شات (تلاش {attempt + 1}): {e}")
-            time.sleep(2)
+
+    for model in config.VISION_MODELS:
+        use_json_mode = True
+        for attempt in range(3):
+            payload = {
+                "model": model,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": VISION_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                    ]
+                }],
+                "temperature": 0,
+                "max_tokens": 1500  # مدل‌های reasoning بخشی از توکن را برای فکر کردن مصرف می‌کنند
+            }
+            if use_json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            try:
+                r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                                  json=payload, headers=headers, timeout=60)
+                if r.status_code == 429:
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                if r.status_code in (400, 422) and use_json_mode:
+                    # بعضی مدل‌ها json_object را پشتیبانی نمی‌کنند؛ بدون آن دوباره امتحان کن
+                    use_json_mode = False
+                    continue
+                if r.status_code in (400, 403, 404):
+                    logger.warning(f"مدل {model} در دسترس نیست ({r.status_code}): {r.text[:200]} - رفتن به مدل بعدی")
+                    break
+                if r.status_code != 200:
+                    logger.error(f"خطای Groq بینایی ({model}): {r.status_code} {r.text[:300]}")
+                    break
+                content = (r.json()["choices"][0]["message"].get("content") or "").strip()
+                content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+                m = re.search(r"\{.*\}", content, flags=re.S)
+                if not m:
+                    logger.error(f"پاسخ بدون JSON از {model}: {content[:200]}")
+                    break
+                logger.info(f"اسکرین‌شات با مدل {model} خوانده شد.")
+                return json.loads(m.group(0))
+            except Exception as e:
+                logger.error(f"خطا در خواندن اسکرین‌شات با {model} (تلاش {attempt + 1}): {e}")
+                time.sleep(2)
     return None
 
 
