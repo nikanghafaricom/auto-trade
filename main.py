@@ -1,17 +1,18 @@
 # ==============================================
-# Render Bot - نسخه اسکرین‌شات
-# دریافت عکس سیگنال از تلگرام -> خواندن با AI بینایی -> ارسال به همروش (اسپات، بدون اهرم)
+# Render Bot - نسخه اسکرین‌شات + انتخاب حد سود با دکمه
+# عکس سیگنال -> خواندن با AI بینایی -> دکمه‌های انتخاب حد سود -> همروش (اسپات، بدون اهرم)
 # ==============================================
 import os
 import re
 import json
 import time
+import uuid
 import base64
 import logging
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
-from typing import Optional, Dict
+from typing import Optional, Dict, Tuple
 
 import requests
 from dotenv import load_dotenv
@@ -28,19 +29,22 @@ logger = logging.getLogger(__name__)
 
 class Config:
     TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-    # فقط پیام‌های این چت‌ها پذیرفته می‌شود (آیدی عددی، چند تا را با کاما جدا کن)
     ALLOWED_CHAT_IDS = [x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", os.getenv("TELEGRAM_PERSONAL_ID", "")).split(",") if x.strip()]
     TELEGRAM_PERSONAL_ID = os.getenv("TELEGRAM_PERSONAL_ID", "")
     GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-    # لیست مدل‌های بینایی به ترتیب اولویت؛ اگر یکی در اکانتت نبود، بعدی امتحان می‌شود
     VISION_MODELS = [m.strip() for m in os.getenv(
         "VISION_MODELS",
         "qwen/qwen3.8-27b,meta-models/muse-spark-open,meta-llama/llama-4-scout-17b-16e-instruct"
     ).split(",") if m.strip()]
+    TEXT_MODELS = [m.strip() for m in os.getenv(
+        "TEXT_MODELS", "openai/gpt-oss-120b,qwen/qwen3.8-27b"
+    ).split(",") if m.strip()]
     HAMRAVESH_WEBHOOK_URL = os.getenv("HAMRAVESH_WEBHOOK_URL", "")
     SECRET_TOKEN = os.getenv("SECRET_TOKEN", "")
-    # اگر قیمت ورود با این درصد از محدوده‌ی ورود فاصله بگیرد... (فعلاً فقط برای لاگ)
     MAX_SL_DISTANCE_PCT = float(os.getenv("MAX_SL_DISTANCE_PCT", 15))
+    # بعد از این مدت دکمه‌ها منقضی می‌شوند (قیمت بازار عوض شده)
+    PENDING_TTL_MIN = int(os.getenv("PENDING_TTL_MIN", 30))
+    MARKET_EXCHANGE = os.getenv("MARKET_EXCHANGE", "coinex")
 
 
 config = Config()
@@ -48,13 +52,34 @@ TG = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}"
 
 
 # ==================== تلگرام ====================
-def tg_send(chat_id: str, text: str):
+def tg_send(chat_id: str, text: str, reply_markup: Optional[dict] = None) -> Optional[int]:
     if not config.TELEGRAM_BOT_TOKEN or not chat_id:
-        return
+        return None
     try:
-        requests.post(f"{TG}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=10)
+        payload = {"chat_id": chat_id, "text": text}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        r = requests.post(f"{TG}/sendMessage", json=payload, timeout=10)
+        return r.json().get("result", {}).get("message_id")
     except Exception as e:
         logger.error(f"خطا در ارسال پیام تلگرام: {e}")
+        return None
+
+
+def tg_answer_callback(cq_id: str, text: str = ""):
+    try:
+        requests.post(f"{TG}/answerCallbackQuery", json={"callback_query_id": cq_id, "text": text}, timeout=8)
+    except Exception as e:
+        logger.error(f"خطا در answerCallbackQuery: {e}")
+
+
+def tg_clear_keyboard(chat_id: str, message_id: int):
+    try:
+        requests.post(f"{TG}/editMessageReplyMarkup",
+                      json={"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
+                      timeout=8)
+    except Exception as e:
+        logger.error(f"خطا در پاک کردن دکمه‌ها: {e}")
 
 
 def tg_download_photo(file_id: str) -> Optional[bytes]:
@@ -68,40 +93,23 @@ def tg_download_photo(file_id: str) -> Optional[bytes]:
         return None
 
 
-# ==================== خواندن اسکرین‌شات با AI بینایی ====================
-VISION_PROMPT = """This is a screenshot of a crypto trading signal card (Persian UI).
-Extract the data and respond ONLY with valid JSON, no markdown, exactly these keys:
-{"symbol": "e.g. BNBUSDT", "side": "LONG" or "SHORT",
- "entry_low": number, "entry_high": number,
- "tp1": number, "tp2": number, "tp3": number, "tp4": number or null,
- "sl": number, "leverage": number or null}
-Rules: numbers must be plain numbers (no commas, no % signs). The percentages next to TPs are NOT prices - use the TP price values (e.g. "TP 2 · 576.84" -> tp2 = 576.84).
-The labels TP1..TP4 may be arranged in a grid out of order; map by the label number, not by position.
-If a value is not visible use null."""
-
-
-def parse_screenshot(image_bytes: bytes) -> Optional[dict]:
+# ==================== Groq (متن و بینایی) با fallback بین مدل‌ها ====================
+def groq_chat_json(models: list, content, max_tokens: int = 1500, temperature: float = 0) -> Optional[dict]:
     if not config.GROQ_API_KEY:
         logger.error("GROQ_API_KEY تنظیم نشده.")
         return None
-    b64 = base64.b64encode(image_bytes).decode()
     headers = {"Authorization": f"Bearer {config.GROQ_API_KEY}", "Content-Type": "application/json"}
-
-    for model in config.VISION_MODELS:
+    for model in models:
         use_json_mode = True
         for attempt in range(3):
             payload = {
                 "model": model,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": VISION_PROMPT},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-                    ]
-                }],
-                "temperature": 0,
-                "max_tokens": 1500  # مدل‌های reasoning بخشی از توکن را برای فکر کردن مصرف می‌کنند
+                "messages": [{"role": "user", "content": content}],
+                "temperature": temperature,
+                "max_tokens": max_tokens
             }
+            if model.startswith("openai/gpt-oss"):
+                payload["reasoning_effort"] = "low"
             if use_json_mode:
                 payload["response_format"] = {"type": "json_object"}
             try:
@@ -111,27 +119,46 @@ def parse_screenshot(image_bytes: bytes) -> Optional[dict]:
                     time.sleep(3 * (attempt + 1))
                     continue
                 if r.status_code in (400, 422) and use_json_mode:
-                    # بعضی مدل‌ها json_object را پشتیبانی نمی‌کنند؛ بدون آن دوباره امتحان کن
                     use_json_mode = False
                     continue
                 if r.status_code in (400, 403, 404):
-                    logger.warning(f"مدل {model} در دسترس نیست ({r.status_code}): {r.text[:200]} - رفتن به مدل بعدی")
+                    logger.warning(f"مدل {model} در دسترس نیست ({r.status_code}): {r.text[:200]} - مدل بعدی")
                     break
                 if r.status_code != 200:
-                    logger.error(f"خطای Groq بینایی ({model}): {r.status_code} {r.text[:300]}")
+                    logger.error(f"خطای Groq ({model}): {r.status_code} {r.text[:300]}")
                     break
-                content = (r.json()["choices"][0]["message"].get("content") or "").strip()
-                content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
-                m = re.search(r"\{.*\}", content, flags=re.S)
+                text = (r.json()["choices"][0]["message"].get("content") or "").strip()
+                text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+                m = re.search(r"\{.*\}", text, flags=re.S)
                 if not m:
-                    logger.error(f"پاسخ بدون JSON از {model}: {content[:200]}")
+                    logger.error(f"پاسخ بدون JSON از {model}: {text[:200]}")
                     break
-                logger.info(f"اسکرین‌شات با مدل {model} خوانده شد.")
+                logger.info(f"پاسخ Groq با مدل {model} دریافت شد.")
                 return json.loads(m.group(0))
             except Exception as e:
-                logger.error(f"خطا در خواندن اسکرین‌شات با {model} (تلاش {attempt + 1}): {e}")
+                logger.error(f"خطا در Groq با {model} (تلاش {attempt + 1}): {e}")
                 time.sleep(2)
     return None
+
+
+VISION_PROMPT = """This is a screenshot of a crypto trading signal card (Persian UI).
+Extract the data and respond ONLY with valid JSON, no markdown, exactly these keys:
+{"symbol": "e.g. BNBUSDT", "side": "LONG" or "SHORT",
+ "entry_low": number, "entry_high": number,
+ "tp1": number, "tp2": number, "tp3": number or null, "tp4": number or null,
+ "sl": number, "leverage": number or null}
+Rules: numbers must be plain numbers (no commas, no % signs). The percentages next to TPs are NOT prices - use the TP price values (e.g. "TP 2 · 576.84" -> tp2 = 576.84).
+The labels TP1..TP4 may be arranged in a grid out of order; map by the label number, not by position.
+If a value is not visible use null."""
+
+
+def parse_screenshot(image_bytes: bytes) -> Optional[dict]:
+    b64 = base64.b64encode(image_bytes).decode()
+    content = [
+        {"type": "text", "text": VISION_PROMPT},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+    ]
+    return groq_chat_json(config.VISION_MODELS, content, max_tokens=1500, temperature=0)
 
 
 def to_float(v) -> Optional[float]:
@@ -141,8 +168,8 @@ def to_float(v) -> Optional[float]:
         return None
 
 
-def validate_signal(raw: dict) -> (Optional[dict], str):
-    """اعتبارسنجی خروجی AI. فقط LONG اسپات قبول می‌شود. اهرم کاملاً نادیده گرفته می‌شود."""
+def validate_signal(raw: dict) -> Tuple[Optional[dict], str]:
+    """فقط LONG اسپات. اهرم نادیده گرفته می‌شود. TP1 و TP2 هر دو لازمند (برای گزینه‌های انتخاب)."""
     side = str(raw.get("side", "")).upper()
     if side != "LONG":
         return None, f"سیگنال {side or 'نامشخص'} است؛ اسپات فقط LONG را پشتیبانی می‌کند."
@@ -162,27 +189,152 @@ def validate_signal(raw: dict) -> (Optional[dict], str):
     entry = (lo + hi) / 2
 
     sl = to_float(raw.get("sl"))
-    tps = {i: to_float(raw.get(f"tp{i}")) for i in range(1, 5)}
+    tp1, tp2 = to_float(raw.get("tp1")), to_float(raw.get("tp2"))
     if sl is None:
         return None, "حد ضرر خوانده نشد."
-    # فقط TP2 استفاده می‌شود؛ بقیه‌ی تارگت‌ها نادیده گرفته می‌شوند
-    tp2 = tps[2]
-    if tp2 is None:
-        return None, "TP2 در اسکرین‌شات خوانده نشد."
-
-    if not (sl < entry < tp2):
-        return None, f"قیمت‌ها منطقی نیستند: SL={sl} | ورود={entry} | TP2={tp2}"
+    if tp1 is None or tp2 is None:
+        return None, "TP1 یا TP2 در اسکرین‌شات خوانده نشد."
+    if not (sl < entry < tp1 < tp2):
+        return None, f"قیمت‌ها منطقی نیستند: SL={sl} | ورود={entry} | TP1={tp1} | TP2={tp2}"
     if (entry - sl) / entry * 100 > config.MAX_SL_DISTANCE_PCT:
         return None, "فاصله‌ی حد ضرر غیرعادی زیاد است؛ احتمالاً خطای خواندن."
 
     return {
         "symbol": symbol, "entry": round(entry, 6), "entry_low": lo, "entry_high": hi,
-        "sl": sl, "tp2": tp2,
-        "ignored_leverage": raw.get("leverage")
+        "sl": sl, "tp1": tp1, "tp2": tp2, "ignored_leverage": raw.get("leverage")
     }, ""
 
 
-# ==================== وضعیت پوزیشن‌ها (سبک) ====================
+# ==================== داده‌ی بازار (برای گزینه‌های ۳ و ۴) ====================
+_exchange = None
+
+
+def get_exchange():
+    global _exchange
+    if _exchange is None:
+        import ccxt
+        _exchange = getattr(ccxt, config.MARKET_EXCHANGE)({'enableRateLimit': True, 'options': {'defaultType': 'spot'}})
+    return _exchange
+
+
+def _ema(vals, span):
+    k = 2 / (span + 1)
+    e = vals[0]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
+def _rsi(closes, n=14):
+    diffs = [closes[i] - closes[i - 1] for i in range(len(closes) - n, len(closes))]
+    gain = sum(d for d in diffs if d > 0) / n
+    loss = sum(-d for d in diffs if d < 0) / n
+    if loss == 0:
+        return 100.0
+    return 100 - 100 / (1 + gain / loss)
+
+
+def _atr(candles, n=14):
+    trs = []
+    for i in range(len(candles) - n, len(candles)):
+        h, l, pc = candles[i][2], candles[i][3], candles[i - 1][4]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return sum(trs) / n
+
+
+def get_market_snapshot(symbol: str) -> Optional[dict]:
+    try:
+        ex = get_exchange()
+        c15 = ex.fetch_ohlcv(symbol, '15m', limit=120)
+        c1h = ex.fetch_ohlcv(symbol, '1h', limit=100)
+        if len(c15) < 60 or len(c1h) < 60:
+            return None
+        closes = [c[4] for c in c15]
+        try:
+            price = float(ex.fetch_ticker(symbol)['last'])
+        except Exception:
+            price = closes[-1]
+        vols = [c[5] for c in c15]
+        base_vol = sum(vols[-22:-2]) / 20
+        closes_1h = [c[4] for c in c1h]
+        return {
+            "price": price,
+            "rsi_15m": round(_rsi(closes), 1),
+            "atr_15m": _atr(c15),
+            "ema20_15m": _ema(closes, 20),
+            "ema50_15m": _ema(closes, 50),
+            "volume_ratio": round(vols[-2] / base_vol, 2) if base_vol else None,
+            "recent_high_40c": max(c[2] for c in c15[-40:]),
+            "trend_1h": "UP" if _ema(closes_1h, 20) > _ema(closes_1h, 50) else "DOWN",
+            "change_1h_pct": round((closes_1h[-1] - closes_1h[-2]) / closes_1h[-2] * 100, 2),
+        }
+    except Exception as e:
+        logger.error(f"خطا در دریافت داده‌ی بازار {symbol}: {e}")
+        return None
+
+
+def compute_middle_tp(sig: dict, snap: Optional[dict]) -> Tuple[float, str]:
+    """نقطه‌ای بین TP1 و TP2 بر اساس شرایط واقعی بازار (مومنتوم، RSI، حجم، مقاومت، دسترس‌پذیری با ATR)."""
+    tp1, tp2 = sig["tp1"], sig["tp2"]
+    if not snap:
+        return round((tp1 + tp2) / 2, 6), "داده‌ی بازار در دسترس نبود؛ وسط ساده‌ی TP1 و TP2 استفاده شد."
+
+    f = 0.5
+    notes = []
+    price = snap["price"]
+    up = snap["ema20_15m"] > snap["ema50_15m"] and snap["trend_1h"] == "UP"
+    if up and 48 <= snap["rsi_15m"] <= 68 and (snap["volume_ratio"] or 0) >= 1.0:
+        f += 0.2
+        notes.append("مومنتوم صعودی و حجم مناسب")
+    elif snap["trend_1h"] == "DOWN" or snap["ema20_15m"] < snap["ema50_15m"]:
+        f -= 0.25
+        notes.append("روند کوتاه‌مدت ضعیف")
+    if snap["rsi_15m"] > 72:
+        f -= 0.2
+        notes.append("RSI بالا (اشباع خرید)")
+    if (snap["volume_ratio"] or 1) < 0.7:
+        f -= 0.1
+        notes.append("حجم کم")
+    f = max(0.15, min(0.85, f))
+    target = tp1 + f * (tp2 - tp1)
+
+    res = snap["recent_high_40c"]
+    if price < res and tp1 < res < tp2:
+        capped = res * 0.998
+        if capped < target:
+            target = capped
+            notes.append("نزدیک مقاومت اخیر")
+
+    reach = price + 4 * snap["atr_15m"]
+    if reach < target:
+        target = reach
+        notes.append("محدود به برد محتمل ATR")
+
+    target = max(tp1, min(target, tp2))
+    return round(target, 6), (" | ".join(notes) or "شرایط خنثی (حدود وسط)")
+
+
+def ai_decide_tp(sig: dict, snap: Optional[dict]) -> Tuple[str, str]:
+    """AI بین TP1 و TP2 انتخاب می‌کند. اگر AI در دسترس نبود → TP1 (محافظه‌کارانه)."""
+    if not snap:
+        return "TP1", "داده‌ی بازار در دسترس نبود؛ گزینه‌ی محافظه‌کارانه (TP1) انتخاب شد."
+    ctx = {
+        "symbol": sig["symbol"], "entry_range": [sig["entry_low"], sig["entry_high"]],
+        "tp1": sig["tp1"], "tp2": sig["tp2"], "sl": sig["sl"],
+        "market_now": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in snap.items()}
+    }
+    prompt = f"""You are a pragmatic spot crypto trader. A long spot trade is about to be opened (no leverage).
+Decide whether the whole position should take profit at TP1 (closer, safer) or TP2 (farther, bigger), based ONLY on the real current market data below (momentum, RSI, volume, 1h trend, nearby resistance via recent_high_40c, and how reachable each target is relative to ATR).
+Prefer TP2 only if the market clearly supports continuation; otherwise TP1.
+Data: {json.dumps(ctx)}
+Respond ONLY JSON: {{"choice": "TP1" or "TP2", "reason": "one short sentence in Persian"}}"""
+    res = groq_chat_json(config.TEXT_MODELS, prompt, max_tokens=800, temperature=0.2)
+    if not res or str(res.get("choice", "")).upper() not in ("TP1", "TP2"):
+        return "TP1", "AI در دسترس نبود؛ گزینه‌ی محافظه‌کارانه (TP1) انتخاب شد."
+    return str(res["choice"]).upper(), str(res.get("reason", ""))[:200]
+
+
+# ==================== وضعیت پوزیشن‌ها ====================
 class Tracker:
     def __init__(self, path="active_real_positions.json"):
         self.path = path
@@ -220,9 +372,11 @@ class Tracker:
 
 tracker = Tracker()
 seen_file_ids = set()
+pending: Dict[str, dict] = {}
+pending_lock = threading.Lock()
 
 
-# ==================== پردازش عکس ====================
+# ==================== ارسال به همروش ====================
 def send_to_hamravesh(payload: dict) -> bool:
     if not config.HAMRAVESH_WEBHOOK_URL:
         logger.error("HAMRAVESH_WEBHOOK_URL تنظیم نشده.")
@@ -234,6 +388,46 @@ def send_to_hamravesh(payload: dict) -> bool:
     except Exception as e:
         logger.error(f"خطا در ارسال به همروش: {e}")
         return False
+
+
+def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], note: str):
+    symbol = sig["symbol"]
+    payload = {
+        "action": "execute_trade",
+        "symbol": symbol,
+        "side": "BUY",                      # همیشه اسپات، بدون اهرم
+        "price": price if price else sig["entry"],
+        "tp1": tp,                          # همروش این کلید را به‌عنوان حد سود می‌خواند
+        "sl": sig["sl"]
+    }
+    if not send_to_hamravesh(payload):
+        tg_send(chat_id, "❌ ارسال به همروش ناموفق بود.")
+        return
+    tracker.open(symbol, {"symbol": symbol, "entry": payload["price"], "sl": sig["sl"],
+                          "tp": tp, "open_time": datetime.now().strftime('%Y-%m-%d %H:%M')})
+    lev_note = f"\n(اهرم {sig['ignored_leverage']}x نادیده گرفته شد)" if sig.get("ignored_leverage") else ""
+    tg_send(chat_id, f"✅ ارسال شد به همروش (اسپات)\n{symbol}\nقیمت مبنا: {payload['price']}\n"
+                     f"حد سود: {tp}\nحد ضرر: {sig['sl']}\n{note}{lev_note}")
+
+
+# ==================== دکمه‌ها ====================
+def send_options(chat_id: str, pid: str, sig: dict, price: Optional[float]):
+    kb = {"inline_keyboard": [
+        [{"text": f"1️⃣ بستن روی TP1 ({sig['tp1']})", "callback_data": f"tp:{pid}:1"}],
+        [{"text": f"2️⃣ بستن روی TP2 ({sig['tp2']})", "callback_data": f"tp:{pid}:2"}],
+        [{"text": "3️⃣ حد وسط (بر اساس شرایط بازار)", "callback_data": f"tp:{pid}:3"}],
+        [{"text": "4️⃣ تصمیم هوش مصنوعی (TP1 یا TP2)", "callback_data": f"tp:{pid}:4"}],
+        [{"text": "5️⃣ لغو معامله", "callback_data": f"tp:{pid}:5"}],
+    ]}
+    price_txt = f"\nقیمت فعلی بازار: {price}" if price else ""
+    msg_id = tg_send(chat_id,
+                     f"📩 سیگنال خوانده شد (اسپات، بدون اهرم)\n{sig['symbol']}\n"
+                     f"ورود: {sig['entry_low']} – {sig['entry_high']}\n"
+                     f"TP1: {sig['tp1']} | TP2: {sig['tp2']}\nSL: {sig['sl']}{price_txt}\n\n"
+                     f"حد سود را انتخاب کن (اعتبار {config.PENDING_TTL_MIN} دقیقه):", kb)
+    with pending_lock:
+        if pid in pending:
+            pending[pid]["message_id"] = msg_id
 
 
 def handle_photo(chat_id: str, file_id: str):
@@ -251,31 +445,86 @@ def handle_photo(chat_id: str, file_id: str):
     if not sig:
         tg_send(chat_id, f"⛔ سیگنال رد شد: {err}")
         return
-    symbol = sig["symbol"]
-    if tracker.has(symbol):
-        tg_send(chat_id, f"⛔ برای {symbol} از قبل پوزیشن باز داریم؛ سیگنال جدید نادیده گرفته شد.")
+    if tracker.has(sig["symbol"]):
+        tg_send(chat_id, f"⛔ برای {sig['symbol']} از قبل پوزیشن باز داریم؛ سیگنال جدید نادیده گرفته شد.")
         return
 
-    # همروش از کلید tp1 به‌عنوان حد سود استفاده می‌کند → TP2 اسکرین‌شات را در آن می‌گذاریم
-    first_tp = sig["tp2"]
-    payload = {
-        "action": "execute_trade",
-        "symbol": symbol,
-        "side": "BUY",              # همیشه اسپات، بدون اهرم
-        "price": sig["entry"],
-        "tp1": first_tp,            # = TP2 اسکرین‌شات (تنها حد سود)
-        "sl": sig["sl"]
-    }
-    if not send_to_hamravesh(payload):
-        tg_send(chat_id, "❌ ارسال به همروش ناموفق بود.")
+    pid = uuid.uuid4().hex[:8]
+    with pending_lock:
+        # پاک کردن موارد منقضی
+        now = time.time()
+        for k in [k for k, v in pending.items() if now - v["created"] > config.PENDING_TTL_MIN * 60]:
+            pending.pop(k, None)
+        pending[pid] = {"sig": sig, "chat_id": chat_id, "created": now, "message_id": None}
+
+    snap = get_market_snapshot(sig["symbol"])
+    send_options(chat_id, pid, sig, snap["price"] if snap else None)
+
+
+def handle_callback(cq: dict):
+    cq_id = cq.get("id", "")
+    data = cq.get("data", "")
+    msg = cq.get("message") or {}
+    chat_id = str(msg.get("chat", {}).get("id", ""))
+    if config.ALLOWED_CHAT_IDS and chat_id not in config.ALLOWED_CHAT_IDS:
+        tg_answer_callback(cq_id)
         return
-    tracker.open(symbol, {"symbol": symbol, "entry": sig["entry"], "sl": sig["sl"],
-                          "tp": first_tp, "open_time": datetime.now().strftime('%Y-%m-%d %H:%M')})
-    lev_note = f"\n(اهرم {sig['ignored_leverage']}x نادیده گرفته شد)" if sig["ignored_leverage"] else ""
-    tg_send(chat_id, f"✅ ارسال شد به همروش (اسپات)\n{symbol}\nورود: {sig['entry_low']} – {sig['entry_high']}\n"
-                     f"حد سود (TP2): {first_tp}\nSL: {sig['sl']}{lev_note}")
+    m = re.match(r"^tp:([0-9a-f]{8}):([1-5])$", data)
+    if not m:
+        tg_answer_callback(cq_id)
+        return
+    pid, opt = m.group(1), int(m.group(2))
+    tg_answer_callback(cq_id, "در حال پردازش...")
+
+    with pending_lock:
+        item = pending.pop(pid, None)
+    if not item or time.time() - item["created"] > config.PENDING_TTL_MIN * 60:
+        tg_send(chat_id, "⌛ این سیگنال منقضی شده یا قبلاً انتخاب شده است. اسکرین‌شات را دوباره بفرست.")
+        return
+    if msg.get("message_id"):
+        tg_clear_keyboard(chat_id, msg["message_id"])
+
+    sig = item["sig"]
+    if opt == 5:
+        tg_send(chat_id, f"🚫 معامله {sig['symbol']} لغو شد.")
+        return
+    if tracker.has(sig["symbol"]):
+        tg_send(chat_id, f"⛔ برای {sig['symbol']} از قبل پوزیشن باز داریم.")
+        return
+
+    snap = get_market_snapshot(sig["symbol"])
+    price = snap["price"] if snap else None
+
+    if opt == 1:
+        tp, note = sig["tp1"], "انتخاب: TP1"
+    elif opt == 2:
+        tp, note = sig["tp2"], "انتخاب: TP2"
+    elif opt == 3:
+        tp, why = compute_middle_tp(sig, snap)
+        note = f"انتخاب: حد وسط ({tp})\nدلیل: {why}"
+    else:
+        choice, why = ai_decide_tp(sig, snap)
+        tp = sig["tp1"] if choice == "TP1" else sig["tp2"]
+        note = f"تصمیم AI: {choice}\nدلیل: {why}"
+
+    # گاردهای واقعیت بازار
+    retry = None
+    if price and price <= sig["sl"]:
+        tg_send(chat_id, f"⛔ قیمت فعلی ({price}) پایین‌تر از حد ضرر ({sig['sl']}) است؛ معامله انجام نشد.")
+        return
+    if price and price >= tp:
+        retry = f"⛔ قیمت فعلی ({price}) از حد سود انتخابی ({tp}) گذشته؛ معامله انجام نشد. گزینه‌ی دیگری انتخاب کن:"
+    if retry:
+        with pending_lock:
+            pending[pid] = item  # دوباره قابل انتخاب
+        tg_send(chat_id, retry)
+        send_options(chat_id, pid, sig, price)
+        return
+
+    execute_trade(chat_id, sig, tp, price, note)
 
 
+# ==================== حلقه تلگرام ====================
 def telegram_loop():
     if not config.TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN تنظیم نشده.")
@@ -285,13 +534,19 @@ def telegram_loop():
         try:
             r = requests.get(f"{TG}/getUpdates", params={
                 "offset": offset, "timeout": 25,
-                "allowed_updates": json.dumps(["message", "channel_post"])
+                "allowed_updates": json.dumps(["message", "channel_post", "callback_query"])
             }, timeout=35)
             if r.status_code != 200:
                 time.sleep(5)
                 continue
             for upd in r.json().get("result", []):
                 offset = upd["update_id"] + 1
+
+                cq = upd.get("callback_query")
+                if cq:
+                    threading.Thread(target=handle_callback, args=(cq,), daemon=True).start()
+                    continue
+
                 msg = upd.get("message") or upd.get("channel_post")
                 if not msg:
                     continue
@@ -299,11 +554,10 @@ def telegram_loop():
                 if config.ALLOWED_CHAT_IDS and chat_id not in config.ALLOWED_CHAT_IDS:
                     logger.warning(f"پیام از چت غیرمجاز نادیده گرفته شد: {chat_id}")
                     continue
-                photos = msg.get("photo")
-                doc = msg.get("document")
+                photos, doc = msg.get("photo"), msg.get("document")
                 file_id = None
                 if photos:
-                    file_id = photos[-1]["file_id"]  # بزرگ‌ترین سایز
+                    file_id = photos[-1]["file_id"]
                 elif doc and str(doc.get("mime_type", "")).startswith("image/"):
                     file_id = doc["file_id"]
                 if not file_id or file_id in seen_file_ids:
@@ -334,7 +588,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            # بدون توکن، هر درخواستی رد می‌شود (حتی اگر SECRET_TOKEN خالی باشد)
             if not config.SECRET_TOKEN or self.headers.get("X-Secret-Token") != config.SECRET_TOKEN:
                 self.send_response(403)
                 self.end_headers()
