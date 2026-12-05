@@ -44,8 +44,7 @@ class Config:
     MAX_SL_DISTANCE_PCT = float(os.getenv("MAX_SL_DISTANCE_PCT", 15))
     # بعد از این مدت دکمه‌ها منقضی می‌شوند (قیمت بازار عوض شده)
     PENDING_TTL_MIN = int(os.getenv("PENDING_TTL_MIN", 30))
-    MARKET_EXCHANGE = os.getenv("MARKET_EXCHANGE", "coinex")
-    # گزینه‌ی «نزدیک TP1»: چند درصد بالاتر از TP1 (کارمزد رفت‌وبرگشت والکس = ۰٫۲۳٪)
+    # گزینه‌ی ۳: ۰٫۲۳٪ قیمت ورود (کارمزد رفت‌وبرگشت) به TP1 اضافه می‌شود
     FEE_COVER_PCT = float(os.getenv("FEE_COVER_PCT", 0.23))
 
 
@@ -208,147 +207,95 @@ def validate_signal(raw: dict) -> Tuple[Optional[dict], str]:
 
 
 # ==================== داده‌ی بازار (برای گزینه‌های ۳ و ۴) ====================
-_exchange = None
-
-
-def get_exchange():
-    global _exchange
-    if _exchange is None:
-        import ccxt
-        _exchange = getattr(ccxt, config.MARKET_EXCHANGE)({'enableRateLimit': True, 'options': {'defaultType': 'spot'}})
-    return _exchange
-
-
-def _ema(vals, span):
-    k = 2 / (span + 1)
-    e = vals[0]
-    for v in vals[1:]:
-        e = v * k + e * (1 - k)
-    return e
-
-
-def _rsi(closes, n=14):
-    diffs = [closes[i] - closes[i - 1] for i in range(len(closes) - n, len(closes))]
-    gain = sum(d for d in diffs if d > 0) / n
-    loss = sum(-d for d in diffs if d < 0) / n
-    if loss == 0:
-        return 100.0
-    return 100 - 100 / (1 + gain / loss)
-
-
-def _atr(candles, n=14):
-    trs = []
-    for i in range(len(candles) - n, len(candles)):
-        h, l, pc = candles[i][2], candles[i][3], candles[i - 1][4]
-        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    return sum(trs) / n
-
-
 def get_market_snapshot(symbol: str) -> Optional[dict]:
+    """داده‌ی بازار «فقط» از والکس و از طریق همروش (رندر به هیچ صرافی دیگری وصل نمی‌شود)."""
+    if not config.HAMRAVESH_WEBHOOK_URL:
+        return None
     try:
-        ex = get_exchange()
-        c15 = ex.fetch_ohlcv(symbol, '15m', limit=120)
-        c1h = ex.fetch_ohlcv(symbol, '1h', limit=100)
-        if len(c15) < 60 or len(c1h) < 60:
+        r = requests.post(config.HAMRAVESH_WEBHOOK_URL, json={"action": "market_snapshot", "symbol": symbol},
+                          headers={"X-Secret-Token": config.SECRET_TOKEN}, timeout=15)
+        if r.status_code != 200:
+            logger.warning(f"اسنپ‌شات والکس از همروش: پاسخ {r.status_code}")
             return None
-        closes = [c[4] for c in c15]
-        try:
-            price = float(ex.fetch_ticker(symbol)['last'])
-        except Exception:
-            price = closes[-1]
-        vols = [c[5] for c in c15]
-        base_vol = sum(vols[-22:-2]) / 20
-        closes_1h = [c[4] for c in c1h]
-        return {
-            "price": price,
-            "rsi_15m": round(_rsi(closes), 1),
-            "atr_15m": _atr(c15),
-            "ema20_15m": _ema(closes, 20),
-            "ema50_15m": _ema(closes, 50),
-            "volume_ratio": round(vols[-2] / base_vol, 2) if base_vol else None,
-            "recent_high_40c": max(c[2] for c in c15[-40:]),
-            "trend_1h": "UP" if _ema(closes_1h, 20) > _ema(closes_1h, 50) else "DOWN",
-            "change_1h_pct": round((closes_1h[-1] - closes_1h[-2]) / closes_1h[-2] * 100, 2),
-        }
+        snap = r.json().get("snapshot")
+        return snap if snap and snap.get("price") else None
     except Exception as e:
-        logger.error(f"خطا در دریافت داده‌ی بازار {symbol}: {e}")
+        logger.error(f"خطا در دریافت اسنپ‌شات والکس از همروش: {e}")
         return None
 
 
 def get_live_price(symbol: str) -> Optional[float]:
-    """فقط قیمت لحظه‌ای (سریع‌تر از snapshot کامل) - برای گزینه‌هایی که اندیکاتور نمی‌خواهند."""
-    try:
-        return float(get_exchange().fetch_ticker(symbol)['last'])
-    except Exception as e:
-        logger.error(f"خطا در دریافت قیمت لحظه‌ای {symbol}: {e}")
-        return None
+    snap = get_market_snapshot(symbol)
+    return snap["price"] if snap else None
 
 
 def compute_near_tp1(sig: dict) -> Tuple[float, str]:
-    """کمی بالاتر از TP1، فقط به‌اندازه‌ی پوشش اختلاف کارمزد (سقف: ۳۰٪ فاصله‌ی TP1 تا TP2)."""
+    """TP1 + ۰٫۲۳٪ «قیمت ورود» (به‌صورت عدد ثابت). اگر ورود محدوده است، سمت بزرگ‌تر محدوده مبناست.
+    سقف: ۳۰٪ فاصله‌ی TP1 تا TP2."""
     tp1, tp2 = sig["tp1"], sig["tp2"]
-    target = tp1 * (1 + config.FEE_COVER_PCT / 100)
+    base = max(sig["entry_low"], sig["entry_high"])
+    add = base * config.FEE_COVER_PCT / 100
+    target = tp1 + add
     cap = tp1 + 0.3 * (tp2 - tp1)
-    note = f"TP1 + {config.FEE_COVER_PCT}% برای پوشش اختلاف کارمزد"
+    note = f"TP1 + {round(add, 6)} (= {config.FEE_COVER_PCT}٪ از ورود {base})"
     if target > cap:
         target = cap
         note += " (به سقف ۳۰٪ فاصله‌ی TP1 تا TP2 محدود شد)"
-    return round(target, 6), note
+    return round(max(tp1, min(target, tp2)), 6), note
+
+
+def _range_position(snap: dict) -> Optional[float]:
+    hi, lo, price = snap.get("high_24h"), snap.get("low_24h"), snap.get("price")
+    if hi and lo and hi > lo and price:
+        return max(0.0, min(1.0, (price - lo) / (hi - lo)))
+    return None
 
 
 def compute_middle_tp(sig: dict, snap: Optional[dict]) -> Tuple[float, str]:
-    """نقطه‌ای بین TP1 و TP2 بر اساس شرایط واقعی بازار (مومنتوم، RSI، حجم، مقاومت، دسترس‌پذیری با ATR)."""
+    """نقطه‌ای بین TP1 و TP2 بر اساس واقعیت بازار «والکس»: تغییر ۲۴ساعته، جای قیمت در بازه‌ی ۲۴ساعته، برد محتمل."""
     tp1, tp2 = sig["tp1"], sig["tp2"]
     if not snap:
-        return round((tp1 + tp2) / 2, 6), "داده‌ی بازار در دسترس نبود؛ وسط ساده‌ی TP1 و TP2 استفاده شد."
+        return round((tp1 + tp2) / 2, 6), "داده‌ی والکس در دسترس نبود؛ وسط ساده‌ی TP1 و TP2 استفاده شد."
 
-    f = 0.5
-    notes = []
+    f, notes = 0.5, []
     price = snap["price"]
-    up = snap["ema20_15m"] > snap["ema50_15m"] and snap["trend_1h"] == "UP"
-    if up and 48 <= snap["rsi_15m"] <= 68 and (snap["volume_ratio"] or 0) >= 1.0:
-        f += 0.2
-        notes.append("مومنتوم صعودی و حجم مناسب")
-    elif snap["trend_1h"] == "DOWN" or snap["ema20_15m"] < snap["ema50_15m"]:
-        f -= 0.25
-        notes.append("روند کوتاه‌مدت ضعیف")
-    if snap["rsi_15m"] > 72:
+    pos = _range_position(snap)
+    ch = snap.get("change_24h_pct")
+    if ch is not None and ch >= 0.5 and pos is not None and 0.4 <= pos <= 0.85:
+        f += 0.15
+        notes.append("روند ۲۴ساعته صعودی و قیمت وسط بازه")
+    if ch is not None and ch <= -1.0:
         f -= 0.2
-        notes.append("RSI بالا (اشباع خرید)")
-    if (snap["volume_ratio"] or 1) < 0.7:
-        f -= 0.1
-        notes.append("حجم کم")
+        notes.append("افت ۲۴ساعته")
+    if pos is not None and pos >= 0.9:
+        f -= 0.2
+        notes.append("قیمت نزدیک سقف ۲۴ساعته")
     f = max(0.15, min(0.85, f))
     target = tp1 + f * (tp2 - tp1)
 
-    res = snap["recent_high_40c"]
-    if price < res and tp1 < res < tp2:
-        capped = res * 0.998
-        if capped < target:
-            target = capped
-            notes.append("نزدیک مقاومت اخیر")
-
-    reach = price + 4 * snap["atr_15m"]
-    if reach < target:
-        target = reach
-        notes.append("محدود به برد محتمل ATR")
-
+    hi, lo = snap.get("high_24h"), snap.get("low_24h")
+    if hi and lo and hi > lo:
+        reach = price + 0.5 * (hi - lo)       # برد محتمل ≈ نصف دامنه‌ی ۲۴ساعته
+        if reach < target:
+            target = reach
+            notes.append("محدود به برد محتمل (نصف دامنه‌ی ۲۴ساعته)")
     target = max(tp1, min(target, tp2))
     return round(target, 6), (" | ".join(notes) or "شرایط خنثی (حدود وسط)")
 
 
 def ai_decide_tp(sig: dict, snap: Optional[dict]) -> Tuple[str, str]:
-    """AI بین TP1 و TP2 انتخاب می‌کند. اگر AI در دسترس نبود → TP1 (محافظه‌کارانه)."""
+    """AI بین TP1 و TP2 انتخاب می‌کند (فقط با داده‌ی والکس). اگر در دسترس نبود → TP1 (محافظه‌کارانه)."""
     if not snap:
-        return "TP1", "داده‌ی بازار در دسترس نبود؛ گزینه‌ی محافظه‌کارانه (TP1) انتخاب شد."
+        return "TP1", "داده‌ی والکس در دسترس نبود؛ گزینه‌ی محافظه‌کارانه (TP1) انتخاب شد."
     ctx = {
         "symbol": sig["symbol"], "entry_range": [sig["entry_low"], sig["entry_high"]],
         "tp1": sig["tp1"], "tp2": sig["tp2"], "sl": sig["sl"],
-        "market_now": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in snap.items()}
+        "wallex_now": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in snap.items()},
+        "position_in_24h_range_0to1": (round(_range_position(snap), 2) if _range_position(snap) is not None else None),
     }
-    prompt = f"""You are a pragmatic spot crypto trader. A long spot trade is about to be opened (no leverage).
-Decide whether the whole position should take profit at TP1 (closer, safer) or TP2 (farther, bigger), based ONLY on the real current market data below (momentum, RSI, volume, 1h trend, nearby resistance via recent_high_40c, and how reachable each target is relative to ATR).
-Prefer TP2 only if the market clearly supports continuation; otherwise TP1.
+    prompt = f"""You are a pragmatic spot crypto trader. A long spot trade (no leverage) is about to be opened on the Wallex exchange.
+Decide whether the whole position should take profit at TP1 (closer, safer) or TP2 (farther, bigger), based ONLY on the real current Wallex market data below (price, 24h change, 24h high/low and the position of price inside that range, volume, bid/ask) and how reachable each target is.
+Prefer TP2 only if the data clearly supports continuation; otherwise TP1.
 Data: {json.dumps(ctx)}
 Respond ONLY JSON: {{"choice": "TP1" or "TP2", "reason": "one short sentence in Persian"}}"""
     res = groq_chat_json(config.TEXT_MODELS, prompt, max_tokens=800, temperature=0.2)
@@ -394,26 +341,33 @@ class Tracker:
 
 
 tracker = Tracker()
-seen_file_ids = set()
 pending: Dict[str, dict] = {}
 pending_lock = threading.Lock()
 
 
 # ==================== ارسال به همروش ====================
-def send_to_hamravesh(payload: dict) -> bool:
+def send_to_hamravesh(payload: dict) -> Tuple[bool, Optional[bool]]:
+    """خروجی: (ارسال موفق بود؟، آیا همروش واقعاً خرید را انجام داد؟ — None اگر همروش قدیمی باشد)"""
     if not config.HAMRAVESH_WEBHOOK_URL:
         logger.error("HAMRAVESH_WEBHOOK_URL تنظیم نشده.")
-        return False
+        return False, None
     try:
         r = requests.post(config.HAMRAVESH_WEBHOOK_URL, json=payload,
-                          headers={"X-Secret-Token": config.SECRET_TOKEN}, timeout=15)
-        return r.status_code == 200
+                          headers={"X-Secret-Token": config.SECRET_TOKEN}, timeout=30)
+        if r.status_code != 200:
+            logger.error(f"همروش پاسخ {r.status_code} داد: {r.text[:200]}")
+            return False, None
+        try:
+            executed = r.json().get("executed")
+        except Exception:
+            executed = None
+        return True, executed
     except Exception as e:
         logger.error(f"خطا در ارسال به همروش: {e}")
-        return False
+        return False, None
 
 
-def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], note: str, adapt: bool = False):
+def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], note: str):
     symbol = sig["symbol"]
     payload = {
         "action": "execute_trade",
@@ -423,47 +377,39 @@ def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], no
         "tp1": tp,                          # همروش این کلید را به‌عنوان حد سود می‌خواند
         "sl": sig["sl"]
     }
-    if adapt:
-        # همروش با قیمت لحظه‌ای والکس نسبت می‌گیرد و TP/SL را متناسب می‌کند
-        payload["adapt_to_wallex"] = True
-        payload["ref_price"] = sig["entry"]  # مرجع = قیمت ورود خودِ اسکرین‌شات (میانگین محدوده‌ی ورود)
-
     # ثبت پوزیشن «قبل» از ارسال: همروش در همان درخواست ممکن است trade_failed برگرداند
-    # و اگر بعد از ارسال ثبت کنیم، پوزیشن ساختگی باقی می‌ماند.
     tracker.open(symbol, {"symbol": symbol, "entry": payload["price"], "sl": sig["sl"],
-                          "tp": tp, "wallex_adapted": adapt,
-                          "open_time": datetime.now().strftime('%Y-%m-%d %H:%M')})
-    if not send_to_hamravesh(payload):
+                          "tp": tp, "open_time": datetime.now().strftime('%Y-%m-%d %H:%M')})
+    ok, executed = send_to_hamravesh(payload)
+    if not ok:
         tracker.close(symbol)
         tg_send(chat_id, "❌ ارسال به همروش ناموفق بود.")
         return
+    if executed is False:
+        # همروش خودش پیام «اجرا نشد + دلیل» را فرستاده؛ پیام موفقیت اشتباه نفرست
+        tracker.close(symbol)
+        return
     lev_note = f"\n(اهرم {sig['ignored_leverage']}x نادیده گرفته شد)" if sig.get("ignored_leverage") else ""
-    mode = "🇮🇷 متناسب با قیمت والکس (محاسبه در همروش)" if adapt else "اعداد اصلی سیگنال"
-    tg_send(chat_id, f"✅ ارسال شد به همروش (اسپات) - {mode}\n{symbol}\nقیمت مرجع: {payload['price']}\n"
+    status = "✅ خرید انجام شد (اسپات)" if executed else "📨 دستور به همروش رسید (اسپات)"
+    tg_send(chat_id, f"{status}\n{symbol}\nقیمت مبنا: {payload['price']}\n"
                      f"حد سود: {tp}\nحد ضرر: {sig['sl']}\n{note}{lev_note}")
 
 
 # ==================== دکمه‌ها ====================
 def send_options(chat_id: str, pid: str, sig: dict, price: Optional[float]):
-    def row(opt: int, label: str, wlabel: str):
-        return [{"text": label, "callback_data": f"tp:{pid}:{opt}:0"},
-                {"text": f"🇮🇷 {wlabel}", "callback_data": f"tp:{pid}:{opt}:1"}]
-
     kb = {"inline_keyboard": [
-        row(1, f"1️⃣ TP1 ({sig['tp1']})", "TP1 والکس"),
-        row(2, f"2️⃣ TP2 ({sig['tp2']})", "TP2 والکس"),
-        row(3, "3️⃣ نزدیک TP1 (+کارمزد)", "نزدیک TP1 والکس"),
-        row(4, "4️⃣ حد وسط (بازار)", "حد وسط والکس"),
-        row(5, "5️⃣ تصمیم AI (TP1/TP2)", "تصمیم AI والکس"),
-        [{"text": "🚫 لغو معامله", "callback_data": f"tp:{pid}:0:0"}],
+        [{"text": f"1️⃣ بستن روی TP1 ({sig['tp1']})", "callback_data": f"tp:{pid}:1"}],
+        [{"text": f"2️⃣ بستن روی TP2 ({sig['tp2']})", "callback_data": f"tp:{pid}:2"}],
+        [{"text": "3️⃣ حد وسط مایل به TP1 (TP1 + ۰٫۲۳٪ ورود)", "callback_data": f"tp:{pid}:3"}],
+        [{"text": "4️⃣ حد وسط (بر اساس شرایط بازار)", "callback_data": f"tp:{pid}:4"}],
+        [{"text": "5️⃣ تصمیم هوش مصنوعی (TP1 یا TP2)", "callback_data": f"tp:{pid}:5"}],
+        [{"text": "🚫 لغو معامله", "callback_data": f"tp:{pid}:0"}],
     ]}
     price_txt = f"\nقیمت فعلی بازار: {price}" if price else ""
     msg_id = tg_send(chat_id,
                      f"📩 سیگنال خوانده شد (اسپات، بدون اهرم)\n{sig['symbol']}\n"
                      f"ورود: {sig['entry_low']} – {sig['entry_high']}\n"
                      f"TP1: {sig['tp1']} | TP2: {sig['tp2']}\nSL: {sig['sl']}{price_txt}\n\n"
-                     f"دکمه‌های 🇮🇷 = همان گزینه، با تناسب به قیمت لحظه‌ای والکس نسبت به قیمت ورود سیگنال (TP و SL هر دو متناسب می‌شوند).\n"
-                     f"بقیه = اعداد اصلی سیگنال.\n"
                      f"حد سود را انتخاب کن (اعتبار {config.PENDING_TTL_MIN} دقیقه):", kb)
     with pending_lock:
         if pid in pending:
@@ -508,11 +454,11 @@ def handle_callback(cq: dict):
     if config.ALLOWED_CHAT_IDS and chat_id not in config.ALLOWED_CHAT_IDS:
         tg_answer_callback(cq_id)
         return
-    m = re.match(r"^tp:([0-9a-f]{8}):([0-5]):([01])$", data)
+    m = re.match(r"^tp:([0-9a-f]{8}):([0-5])$", data)
     if not m:
         tg_answer_callback(cq_id)
         return
-    pid, opt, wallex = m.group(1), int(m.group(2)), m.group(3) == "1"   # opt 0 = لغو
+    pid, opt = m.group(1), int(m.group(2))   # opt 0 = لغو
     tg_answer_callback(cq_id, "در حال پردازش...")
 
     with pending_lock:
@@ -531,13 +477,8 @@ def handle_callback(cq: dict):
         tg_send(chat_id, f"⛔ برای {sig['symbol']} از قبل پوزیشن باز داریم.")
         return
 
-    # برای سرعت: فقط گزینه‌های ۴ و ۵ داده‌ی کامل بازار (اندیکاتورها) لازم دارند؛ بقیه فقط قیمت لحظه‌ای
-    snap = None
-    if opt in (4, 5):
-        snap = get_market_snapshot(sig["symbol"])
-        price = snap["price"] if snap else None
-    else:
-        price = get_live_price(sig["symbol"])
+    snap = get_market_snapshot(sig["symbol"])      # قیمت و آمار والکس (از طریق همروش)
+    price = snap["price"] if snap else None
 
     if opt == 1:
         tp, note = sig["tp1"], "انتخاب: TP1"
@@ -545,7 +486,7 @@ def handle_callback(cq: dict):
         tp, note = sig["tp2"], "انتخاب: TP2"
     elif opt == 3:
         tp, why = compute_near_tp1(sig)
-        note = f"انتخاب: نزدیک TP1 ({tp})\nدلیل: {why}"
+        note = f"انتخاب: حد وسط مایل به TP1 ({tp})\nدلیل: {why}"
     elif opt == 4:
         tp, why = compute_middle_tp(sig, snap)
         note = f"انتخاب: حد وسط ({tp})\nدلیل: {why}"
@@ -568,7 +509,7 @@ def handle_callback(cq: dict):
         send_options(chat_id, pid, sig, price)
         return
 
-    execute_trade(chat_id, sig, tp, price, note, adapt=wallex)
+    execute_trade(chat_id, sig, tp, price, note)
 
 
 # ==================== حلقه تلگرام ====================
@@ -584,6 +525,7 @@ def telegram_loop():
                 "allowed_updates": json.dumps(["message", "channel_post", "callback_query"])
             }, timeout=35)
             if r.status_code != 200:
+                logger.error(f"getUpdates پاسخ {r.status_code} داد: {r.text[:200]}")
                 time.sleep(5)
                 continue
             for upd in r.json().get("result", []):
@@ -607,9 +549,9 @@ def telegram_loop():
                     file_id = photos[-1]["file_id"]
                 elif doc and str(doc.get("mime_type", "")).startswith("image/"):
                     file_id = doc["file_id"]
-                if not file_id or file_id in seen_file_ids:
+                logger.info(f"پیام دریافت شد از چت {chat_id} | {'عکس' if file_id else 'غیرعکس (نادیده)'}")
+                if not file_id:
                     continue
-                seen_file_ids.add(file_id)
                 threading.Thread(target=handle_photo, args=(chat_id, file_id), daemon=True).start()
         except Exception as e:
             logger.error(f"خطا در حلقه تلگرام: {e}")
@@ -659,7 +601,9 @@ class Handler(BaseHTTPRequestHandler):
                 tg_send(config.TELEGRAM_PERSONAL_ID, str(data.get("text", ""))[:1500])
             elif action == "trade_failed":
                 tracker.close(symbol)
-                tg_send(config.TELEGRAM_PERSONAL_ID, f"⚠️ همروش نتوانست خرید {symbol} را اجرا کند.")
+                reason = str(data.get("reason") or "").strip()
+                tg_send(config.TELEGRAM_PERSONAL_ID,
+                        f"⚠️ همروش نتوانست خرید {symbol} را اجرا کند." + (f"\nدلیل: {reason}" if reason else ""))
             self._ok({"status": "received"})
         except Exception as e:
             logger.error(f"خطا در وب‌هوک: {e}")
