@@ -426,7 +426,7 @@ def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], no
     if adapt:
         # همروش با قیمت لحظه‌ای والکس نسبت می‌گیرد و TP/SL را متناسب می‌کند
         payload["adapt_to_wallex"] = True
-        payload["ref_price"] = price        # قیمت جهانی لحظه‌ی کلیک (مرجع)
+        payload["ref_price"] = sig["entry"]  # مرجع = قیمت ورود خودِ اسکرین‌شات (میانگین محدوده‌ی ورود)
 
     # ثبت پوزیشن «قبل» از ارسال: همروش در همان درخواست ممکن است trade_failed برگرداند
     # و اگر بعد از ارسال ثبت کنیم، پوزیشن ساختگی باقی می‌ماند.
@@ -462,7 +462,7 @@ def send_options(chat_id: str, pid: str, sig: dict, price: Optional[float]):
                      f"📩 سیگنال خوانده شد (اسپات، بدون اهرم)\n{sig['symbol']}\n"
                      f"ورود: {sig['entry_low']} – {sig['entry_high']}\n"
                      f"TP1: {sig['tp1']} | TP2: {sig['tp2']}\nSL: {sig['sl']}{price_txt}\n\n"
-                     f"دکمه‌های 🇮🇷 = همان گزینه، با تناسب به قیمت لحظه‌ای والکس (TP و SL هر دو متناسب می‌شوند).\n"
+                     f"دکمه‌های 🇮🇷 = همان گزینه، با تناسب به قیمت لحظه‌ای والکس نسبت به قیمت ورود سیگنال (TP و SL هر دو متناسب می‌شوند).\n"
                      f"بقیه = اعداد اصلی سیگنال.\n"
                      f"حد سود را انتخاب کن (اعتبار {config.PENDING_TTL_MIN} دقیقه):", kb)
     with pending_lock:
@@ -559,9 +559,7 @@ def handle_callback(cq: dict):
         tg_send(chat_id, f"⛔ قیمت فعلی ({price}) پایین‌تر از حد ضرر ({sig['sl']}) است؛ معامله انجام نشد.")
         return
     problem = None
-    if wallex and not price:
-        problem = "⛔ قیمت مرجع بازار در دسترس نبود؛ تطبیق با والکس ممکن نیست. دوباره امتحان کن یا گزینه‌ی اعداد اصلی را بزن:"
-    elif price and price >= tp:
+    if price and price >= tp:
         problem = f"⛔ قیمت فعلی ({price}) از حد سود انتخابی ({tp}) گذشته؛ معامله انجام نشد. گزینه‌ی دیگری انتخاب کن:"
     if problem:
         with pending_lock:
