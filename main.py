@@ -45,6 +45,8 @@ class Config:
     # بعد از این مدت دکمه‌ها منقضی می‌شوند (قیمت بازار عوض شده)
     PENDING_TTL_MIN = int(os.getenv("PENDING_TTL_MIN", 30))
     MARKET_EXCHANGE = os.getenv("MARKET_EXCHANGE", "coinex")
+    # گزینه‌ی «نزدیک TP1»: چند درصد بالاتر از TP1 (کارمزد رفت‌وبرگشت والکس = ۰٫۲۳٪)
+    FEE_COVER_PCT = float(os.getenv("FEE_COVER_PCT", 0.23))
 
 
 config = Config()
@@ -273,6 +275,27 @@ def get_market_snapshot(symbol: str) -> Optional[dict]:
         return None
 
 
+def get_live_price(symbol: str) -> Optional[float]:
+    """فقط قیمت لحظه‌ای (سریع‌تر از snapshot کامل) - برای گزینه‌هایی که اندیکاتور نمی‌خواهند."""
+    try:
+        return float(get_exchange().fetch_ticker(symbol)['last'])
+    except Exception as e:
+        logger.error(f"خطا در دریافت قیمت لحظه‌ای {symbol}: {e}")
+        return None
+
+
+def compute_near_tp1(sig: dict) -> Tuple[float, str]:
+    """کمی بالاتر از TP1، فقط به‌اندازه‌ی پوشش اختلاف کارمزد (سقف: ۳۰٪ فاصله‌ی TP1 تا TP2)."""
+    tp1, tp2 = sig["tp1"], sig["tp2"]
+    target = tp1 * (1 + config.FEE_COVER_PCT / 100)
+    cap = tp1 + 0.3 * (tp2 - tp1)
+    note = f"TP1 + {config.FEE_COVER_PCT}% برای پوشش اختلاف کارمزد"
+    if target > cap:
+        target = cap
+        note += " (به سقف ۳۰٪ فاصله‌ی TP1 تا TP2 محدود شد)"
+    return round(target, 6), note
+
+
 def compute_middle_tp(sig: dict, snap: Optional[dict]) -> Tuple[float, str]:
     """نقطه‌ای بین TP1 و TP2 بر اساس شرایط واقعی بازار (مومنتوم، RSI، حجم، مقاومت، دسترس‌پذیری با ATR)."""
     tp1, tp2 = sig["tp1"], sig["tp2"]
@@ -390,7 +413,7 @@ def send_to_hamravesh(payload: dict) -> bool:
         return False
 
 
-def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], note: str):
+def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], note: str, adapt: bool = False):
     symbol = sig["symbol"]
     payload = {
         "action": "execute_trade",
@@ -400,30 +423,47 @@ def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], no
         "tp1": tp,                          # همروش این کلید را به‌عنوان حد سود می‌خواند
         "sl": sig["sl"]
     }
+    if adapt:
+        # همروش با قیمت لحظه‌ای والکس نسبت می‌گیرد و TP/SL را متناسب می‌کند
+        payload["adapt_to_wallex"] = True
+        payload["ref_price"] = price        # قیمت جهانی لحظه‌ی کلیک (مرجع)
+
+    # ثبت پوزیشن «قبل» از ارسال: همروش در همان درخواست ممکن است trade_failed برگرداند
+    # و اگر بعد از ارسال ثبت کنیم، پوزیشن ساختگی باقی می‌ماند.
+    tracker.open(symbol, {"symbol": symbol, "entry": payload["price"], "sl": sig["sl"],
+                          "tp": tp, "wallex_adapted": adapt,
+                          "open_time": datetime.now().strftime('%Y-%m-%d %H:%M')})
     if not send_to_hamravesh(payload):
+        tracker.close(symbol)
         tg_send(chat_id, "❌ ارسال به همروش ناموفق بود.")
         return
-    tracker.open(symbol, {"symbol": symbol, "entry": payload["price"], "sl": sig["sl"],
-                          "tp": tp, "open_time": datetime.now().strftime('%Y-%m-%d %H:%M')})
     lev_note = f"\n(اهرم {sig['ignored_leverage']}x نادیده گرفته شد)" if sig.get("ignored_leverage") else ""
-    tg_send(chat_id, f"✅ ارسال شد به همروش (اسپات)\n{symbol}\nقیمت مبنا: {payload['price']}\n"
+    mode = "🇮🇷 متناسب با قیمت والکس (محاسبه در همروش)" if adapt else "اعداد اصلی سیگنال"
+    tg_send(chat_id, f"✅ ارسال شد به همروش (اسپات) - {mode}\n{symbol}\nقیمت مرجع: {payload['price']}\n"
                      f"حد سود: {tp}\nحد ضرر: {sig['sl']}\n{note}{lev_note}")
 
 
 # ==================== دکمه‌ها ====================
 def send_options(chat_id: str, pid: str, sig: dict, price: Optional[float]):
+    def row(opt: int, label: str, wlabel: str):
+        return [{"text": label, "callback_data": f"tp:{pid}:{opt}:0"},
+                {"text": f"🇮🇷 {wlabel}", "callback_data": f"tp:{pid}:{opt}:1"}]
+
     kb = {"inline_keyboard": [
-        [{"text": f"1️⃣ بستن روی TP1 ({sig['tp1']})", "callback_data": f"tp:{pid}:1"}],
-        [{"text": f"2️⃣ بستن روی TP2 ({sig['tp2']})", "callback_data": f"tp:{pid}:2"}],
-        [{"text": "3️⃣ حد وسط (بر اساس شرایط بازار)", "callback_data": f"tp:{pid}:3"}],
-        [{"text": "4️⃣ تصمیم هوش مصنوعی (TP1 یا TP2)", "callback_data": f"tp:{pid}:4"}],
-        [{"text": "5️⃣ لغو معامله", "callback_data": f"tp:{pid}:5"}],
+        row(1, f"1️⃣ TP1 ({sig['tp1']})", "TP1 والکس"),
+        row(2, f"2️⃣ TP2 ({sig['tp2']})", "TP2 والکس"),
+        row(3, "3️⃣ نزدیک TP1 (+کارمزد)", "نزدیک TP1 والکس"),
+        row(4, "4️⃣ حد وسط (بازار)", "حد وسط والکس"),
+        row(5, "5️⃣ تصمیم AI (TP1/TP2)", "تصمیم AI والکس"),
+        [{"text": "🚫 لغو معامله", "callback_data": f"tp:{pid}:0:0"}],
     ]}
     price_txt = f"\nقیمت فعلی بازار: {price}" if price else ""
     msg_id = tg_send(chat_id,
                      f"📩 سیگنال خوانده شد (اسپات، بدون اهرم)\n{sig['symbol']}\n"
                      f"ورود: {sig['entry_low']} – {sig['entry_high']}\n"
                      f"TP1: {sig['tp1']} | TP2: {sig['tp2']}\nSL: {sig['sl']}{price_txt}\n\n"
+                     f"دکمه‌های 🇮🇷 = همان گزینه، با تناسب به قیمت لحظه‌ای والکس (TP و SL هر دو متناسب می‌شوند).\n"
+                     f"بقیه = اعداد اصلی سیگنال.\n"
                      f"حد سود را انتخاب کن (اعتبار {config.PENDING_TTL_MIN} دقیقه):", kb)
     with pending_lock:
         if pid in pending:
@@ -457,8 +497,7 @@ def handle_photo(chat_id: str, file_id: str):
             pending.pop(k, None)
         pending[pid] = {"sig": sig, "chat_id": chat_id, "created": now, "message_id": None}
 
-    snap = get_market_snapshot(sig["symbol"])
-    send_options(chat_id, pid, sig, snap["price"] if snap else None)
+    send_options(chat_id, pid, sig, get_live_price(sig["symbol"]))
 
 
 def handle_callback(cq: dict):
@@ -469,11 +508,11 @@ def handle_callback(cq: dict):
     if config.ALLOWED_CHAT_IDS and chat_id not in config.ALLOWED_CHAT_IDS:
         tg_answer_callback(cq_id)
         return
-    m = re.match(r"^tp:([0-9a-f]{8}):([1-5])$", data)
+    m = re.match(r"^tp:([0-9a-f]{8}):([0-5]):([01])$", data)
     if not m:
         tg_answer_callback(cq_id)
         return
-    pid, opt = m.group(1), int(m.group(2))
+    pid, opt, wallex = m.group(1), int(m.group(2)), m.group(3) == "1"   # opt 0 = لغو
     tg_answer_callback(cq_id, "در حال پردازش...")
 
     with pending_lock:
@@ -485,21 +524,29 @@ def handle_callback(cq: dict):
         tg_clear_keyboard(chat_id, msg["message_id"])
 
     sig = item["sig"]
-    if opt == 5:
+    if opt == 0:
         tg_send(chat_id, f"🚫 معامله {sig['symbol']} لغو شد.")
         return
     if tracker.has(sig["symbol"]):
         tg_send(chat_id, f"⛔ برای {sig['symbol']} از قبل پوزیشن باز داریم.")
         return
 
-    snap = get_market_snapshot(sig["symbol"])
-    price = snap["price"] if snap else None
+    # برای سرعت: فقط گزینه‌های ۴ و ۵ داده‌ی کامل بازار (اندیکاتورها) لازم دارند؛ بقیه فقط قیمت لحظه‌ای
+    snap = None
+    if opt in (4, 5):
+        snap = get_market_snapshot(sig["symbol"])
+        price = snap["price"] if snap else None
+    else:
+        price = get_live_price(sig["symbol"])
 
     if opt == 1:
         tp, note = sig["tp1"], "انتخاب: TP1"
     elif opt == 2:
         tp, note = sig["tp2"], "انتخاب: TP2"
     elif opt == 3:
+        tp, why = compute_near_tp1(sig)
+        note = f"انتخاب: نزدیک TP1 ({tp})\nدلیل: {why}"
+    elif opt == 4:
         tp, why = compute_middle_tp(sig, snap)
         note = f"انتخاب: حد وسط ({tp})\nدلیل: {why}"
     else:
@@ -508,20 +555,22 @@ def handle_callback(cq: dict):
         note = f"تصمیم AI: {choice}\nدلیل: {why}"
 
     # گاردهای واقعیت بازار
-    retry = None
     if price and price <= sig["sl"]:
         tg_send(chat_id, f"⛔ قیمت فعلی ({price}) پایین‌تر از حد ضرر ({sig['sl']}) است؛ معامله انجام نشد.")
         return
-    if price and price >= tp:
-        retry = f"⛔ قیمت فعلی ({price}) از حد سود انتخابی ({tp}) گذشته؛ معامله انجام نشد. گزینه‌ی دیگری انتخاب کن:"
-    if retry:
+    problem = None
+    if wallex and not price:
+        problem = "⛔ قیمت مرجع بازار در دسترس نبود؛ تطبیق با والکس ممکن نیست. دوباره امتحان کن یا گزینه‌ی اعداد اصلی را بزن:"
+    elif price and price >= tp:
+        problem = f"⛔ قیمت فعلی ({price}) از حد سود انتخابی ({tp}) گذشته؛ معامله انجام نشد. گزینه‌ی دیگری انتخاب کن:"
+    if problem:
         with pending_lock:
             pending[pid] = item  # دوباره قابل انتخاب
-        tg_send(chat_id, retry)
+        tg_send(chat_id, problem)
         send_options(chat_id, pid, sig, price)
         return
 
-    execute_trade(chat_id, sig, tp, price, note)
+    execute_trade(chat_id, sig, tp, price, note, adapt=wallex)
 
 
 # ==================== حلقه تلگرام ====================
@@ -608,6 +657,8 @@ class Handler(BaseHTTPRequestHandler):
                 emoji = "✅" if pnl >= 0 else "❌"
                 tg_send(config.TELEGRAM_PERSONAL_ID,
                         f"{emoji} معامله {symbol} بسته شد\nقیمت خروج: {data.get('exit_price')}\nنتیجه: {pnl:+.2f}%")
+            elif action == "trade_info":
+                tg_send(config.TELEGRAM_PERSONAL_ID, str(data.get("text", ""))[:1500])
             elif action == "trade_failed":
                 tracker.close(symbol)
                 tg_send(config.TELEGRAM_PERSONAL_ID, f"⚠️ همروش نتوانست خرید {symbol} را اجرا کند.")
