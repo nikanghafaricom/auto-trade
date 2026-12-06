@@ -244,6 +244,27 @@ def compute_near_tp1(sig: dict) -> Tuple[float, str]:
     return round(max(tp1, min(target, tp2)), 6), note
 
 
+def scale_signal(sig: dict, live_price: float) -> dict:
+    """حالت تناسبی: همه‌ی اعداد سیگنال (ورود، TP1، TP2، SL) با نسبت «قیمت لحظه‌ی والکس ÷ قیمت ورود سیگنال»
+    بازسازی می‌شوند؛ یعنی درصد سود/زیان نسبت به ورود، عیناً حفظ و روی قیمت ورود واقعی اعمال می‌شود."""
+    k = live_price / sig["entry"]
+    s2 = dict(sig)
+    for key in ("entry_low", "entry_high", "sl", "tp1", "tp2"):
+        s2[key] = round(sig[key] * k, 8)
+    s2["entry"] = round(live_price, 8)
+    return s2
+
+
+def scale_note(sig: dict, scaled: dict) -> str:
+    def pct(a, b):
+        return f"{(a / b - 1) * 100:+.2f}٪"
+    return (f"⚖️ حالت تناسبی (بر پایه‌ی قیمت لحظه‌ای والکس)\n"
+            f"ورود سیگنال: {sig['entry']} ← ورود والکس: {scaled['entry']}\n"
+            f"TP1: {sig['tp1']} ← {scaled['tp1']} ({pct(scaled['tp1'], scaled['entry'])})\n"
+            f"TP2: {sig['tp2']} ← {scaled['tp2']} ({pct(scaled['tp2'], scaled['entry'])})\n"
+            f"SL: {sig['sl']} ← {scaled['sl']} ({pct(scaled['sl'], scaled['entry'])})")
+
+
 def _range_position(snap: dict) -> Optional[float]:
     hi, lo, price = snap.get("high_24h"), snap.get("low_24h"), snap.get("price")
     if hi and lo and hi > lo and price:
@@ -397,12 +418,21 @@ def execute_trade(chat_id: str, sig: dict, tp: float, price: Optional[float], no
 
 # ==================== دکمه‌ها ====================
 def send_options(chat_id: str, pid: str, sig: dict, price: Optional[float]):
+    # ستون راست = همان گزینه‌های قبلی (۱ تا ۵) | ستون چپ = همان حالت‌ها، تناسبی روی قیمت لحظه‌ی والکس (۶ تا ۱۰)
+    sc = scale_signal(sig, price) if price else None
+    t1p = f" ({sc['tp1']})" if sc else ""
+    t2p = f" ({sc['tp2']})" if sc else ""
     kb = {"inline_keyboard": [
-        [{"text": f"1️⃣ بستن روی TP1 ({sig['tp1']})", "callback_data": f"tp:{pid}:1"}],
-        [{"text": f"2️⃣ بستن روی TP2 ({sig['tp2']})", "callback_data": f"tp:{pid}:2"}],
-        [{"text": "3️⃣ حد وسط مایل به TP1 (TP1 + ۰٫۲۳٪ ورود)", "callback_data": f"tp:{pid}:3"}],
-        [{"text": "4️⃣ حد وسط (بر اساس شرایط بازار)", "callback_data": f"tp:{pid}:4"}],
-        [{"text": "5️⃣ تصمیم هوش مصنوعی (TP1 یا TP2)", "callback_data": f"tp:{pid}:5"}],
+        [{"text": f"1️⃣ TP1 ({sig['tp1']})", "callback_data": f"tp:{pid}:1"},
+         {"text": f"6️⃣ TP1 تناسبی{t1p}", "callback_data": f"tp:{pid}:6"}],
+        [{"text": f"2️⃣ TP2 ({sig['tp2']})", "callback_data": f"tp:{pid}:2"},
+         {"text": f"7️⃣ TP2 تناسبی{t2p}", "callback_data": f"tp:{pid}:7"}],
+        [{"text": "3️⃣ مایل به TP1 (+۰٫۲۳٪)", "callback_data": f"tp:{pid}:3"},
+         {"text": "8️⃣ مایل به TP1 تناسبی", "callback_data": f"tp:{pid}:8"}],
+        [{"text": "4️⃣ حد وسط (بازار)", "callback_data": f"tp:{pid}:4"},
+         {"text": "9️⃣ حد وسط تناسبی", "callback_data": f"tp:{pid}:9"}],
+        [{"text": "5️⃣ تصمیم AI (TP1/TP2)", "callback_data": f"tp:{pid}:5"},
+         {"text": "🔟 تصمیم AI تناسبی", "callback_data": f"tp:{pid}:10"}],
         [{"text": "🚫 لغو معامله", "callback_data": f"tp:{pid}:0"}],
     ]}
     price_txt = f"\nقیمت فعلی بازار: {price}" if price else ""
@@ -410,6 +440,8 @@ def send_options(chat_id: str, pid: str, sig: dict, price: Optional[float]):
                      f"📩 سیگنال خوانده شد (اسپات، بدون اهرم)\n{sig['symbol']}\n"
                      f"ورود: {sig['entry_low']} – {sig['entry_high']}\n"
                      f"TP1: {sig['tp1']} | TP2: {sig['tp2']}\nSL: {sig['sl']}{price_txt}\n\n"
+                     f"ستون راست: اعداد خود سیگنال\n"
+                     f"ستون چپ (تناسبی): همان حالت، ولی TP/SL با قیمت ورود لحظه‌ی والکس تناسب می‌بندد\n\n"
                      f"حد سود را انتخاب کن (اعتبار {config.PENDING_TTL_MIN} دقیقه):", kb)
     with pending_lock:
         if pid in pending:
@@ -454,11 +486,14 @@ def handle_callback(cq: dict):
     if config.ALLOWED_CHAT_IDS and chat_id not in config.ALLOWED_CHAT_IDS:
         tg_answer_callback(cq_id)
         return
-    m = re.match(r"^tp:([0-9a-f]{8}):([0-5])$", data)
+    m = re.match(r"^tp:([0-9a-f]{8}):(\d{1,2})$", data)
     if not m:
         tg_answer_callback(cq_id)
         return
-    pid, opt = m.group(1), int(m.group(2))   # opt 0 = لغو
+    pid, opt = m.group(1), int(m.group(2))   # opt 0 = لغو | 1-5 = سیگنال عیناً | 6-10 = همان‌ها تناسبی
+    if opt > 10:
+        tg_answer_callback(cq_id)
+        return
     tg_answer_callback(cq_id, "در حال پردازش...")
 
     with pending_lock:
@@ -480,20 +515,35 @@ def handle_callback(cq: dict):
     snap = get_market_snapshot(sig["symbol"])      # قیمت و آمار والکس (از طریق همروش)
     price = snap["price"] if snap else None
 
-    if opt == 1:
+    proportional = opt >= 6
+    base_opt = opt - 5 if proportional else opt
+    prop_note = ""
+    if proportional:
+        if not price:
+            with pending_lock:
+                pending[pid] = item  # دوباره قابل انتخاب
+            tg_send(chat_id, "⛔ قیمت لحظه‌ای والکس در دسترس نیست، حالت تناسبی ممکن نیست. دوباره امتحان کن یا گزینه‌ی عادی را بزن:")
+            send_options(chat_id, pid, sig, None)
+            return
+        orig_sig = sig
+        sig = scale_signal(orig_sig, price)       # از اینجا به بعد همه‌چیز روی اعداد تناسبی کار می‌کند
+        prop_note = scale_note(orig_sig, sig) + "\n"
+
+    if base_opt == 1:
         tp, note = sig["tp1"], "انتخاب: TP1"
-    elif opt == 2:
+    elif base_opt == 2:
         tp, note = sig["tp2"], "انتخاب: TP2"
-    elif opt == 3:
+    elif base_opt == 3:
         tp, why = compute_near_tp1(sig)
         note = f"انتخاب: حد وسط مایل به TP1 ({tp})\nدلیل: {why}"
-    elif opt == 4:
+    elif base_opt == 4:
         tp, why = compute_middle_tp(sig, snap)
         note = f"انتخاب: حد وسط ({tp})\nدلیل: {why}"
     else:
         choice, why = ai_decide_tp(sig, snap)
         tp = sig["tp1"] if choice == "TP1" else sig["tp2"]
         note = f"تصمیم AI: {choice}\nدلیل: {why}"
+    note = prop_note + note
 
     # گاردهای واقعیت بازار
     if price and price <= sig["sl"]:
@@ -506,7 +556,7 @@ def handle_callback(cq: dict):
         with pending_lock:
             pending[pid] = item  # دوباره قابل انتخاب
         tg_send(chat_id, problem)
-        send_options(chat_id, pid, sig, price)
+        send_options(chat_id, pid, item["sig"], price)
         return
 
     execute_trade(chat_id, sig, tp, price, note)
